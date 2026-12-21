@@ -49,31 +49,5 @@
       "Bash(ls *)",
       "Bash(ls)"
     ]
-  },
-  "hooks": {
-    "SubagentStart": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash \"$HOME/.claude/hooks/tmux-agent-start.sh\"",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "SubagentStop": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "bash \"$HOME/.claude/hooks/tmux-agent-stop.sh\"",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
   }
 }
