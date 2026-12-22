@@ -271,4 +271,4 @@ Everything else (file edits, bash commands, git operations) prompts for approval
 
 - Start messages with `#` to add a note without triggering a response
 - Use `Shift+Tab` to cycle through tool approval options
-- Claude can set/read tmux session notes directly via `tmux set-environment TNOTE "message"`
+- Claude can set/read tmux session notes directly via `tmux set-option @tnote "message"`

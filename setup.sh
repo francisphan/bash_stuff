@@ -35,7 +35,7 @@ get_choice() {
             echo "$choice"
             return 0
         else
-            print_warning "Invalid choice. Please try again."
+            print_warning "Invalid choice. Please try again." >&2  # stdout is the answer
         fi
     done
 }

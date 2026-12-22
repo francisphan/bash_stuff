@@ -61,7 +61,7 @@ info()      { INFO+=("$1"); }
 plural() { [[ "$1" == 1 ]] && echo "$1 $2" || echo "$1 $2s"; }
 
 #========== Repo state ==========
-# These three are also shipped to the peer over ssh (via declare -f), so they
+# These four are also shipped to the peer over ssh (via declare -f), so they
 # must stay self-contained: no globals, no helpers.
 
 # Branches holding commits that exist on no remote, as "branch:count,..." or "-"
@@ -96,12 +96,19 @@ repo_gone() {
     echo "${out:--}"
 }
 
-# One TSV line per repo: name, origin url, branch, HEAD, unpushed, dirty count, gone
+# True for a linked worktree ("git worktree add"), whose branches belong to the
+# repo it was made from. Only a worktree's git dir has a commondir file
+is_worktree() {
+    [[ -f "$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null)/commondir" ]]
+}
+
+# One TSV line per repo: name, origin url, branch, HEAD, unpushed, dirty count, gone.
+# Linked worktrees are left out, or the other machine would clone them
 emit_state() {
     local root="$1" d url br head
     for d in "$root"/*/; do
         d="${d%/}"
-        [[ -e "$d/.git" ]] || continue
+        [[ -e "$d/.git" ]] && ! is_worktree "$d" || continue
         url=$(git -C "$d" remote get-url origin 2>/dev/null) || url="-"
         br=$(git -C "$d" symbolic-ref --short -q HEAD) || br="-"
         head=$(git -C "$d" rev-parse -q --verify HEAD 2>/dev/null) || head="-"
@@ -215,7 +222,7 @@ fetch_peer_state() {
     [[ "$ROOT" == "$HOME"/* ]] && remote_root="\$HOME/${ROOT#"$HOME"/}"
     ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new \
         "$PEER_USER@$ip" bash -s <<EOF
-$(declare -f repo_unpushed repo_gone emit_state)
+$(declare -f repo_unpushed repo_gone is_worktree emit_state)
 emit_state "$remote_root"
 EOF
 }
@@ -283,6 +290,7 @@ sync_peer() {
     for name in "$ROOT"/*/; do
         name="${name%/}"; name="${name##*/}"
         [[ -e "$ROOT/$name/.git" && "$seen" != *" $name "* && "$IGNORE" != *" $name "* ]] || continue
+        is_worktree "$ROOT/$name" && continue
         git -C "$ROOT/$name" remote get-url origin &>/dev/null || continue
         info "$name: not on $peer$suffix -- it will clone it on its next sync while $SELF is online"
     done
