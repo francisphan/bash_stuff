@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """swarm - live wall of Claude Code agents, one pane per agent.
 
-Usage: swarm [--mute] [--linger SECONDS]
+Usage: swarm [--local] [--mute] [--linger SECONDS] [HOST ...]
 Keys:  q quit   m mute/unmute
 
 Read-only: follows the files Claude Code already writes under ~/.claude
 (sessions/<pid>.json and projects/*/<session>/subagents/), so it needs no hooks
 and can be started or stopped at any time, in any terminal.
+
+Also shows the agents of other machines, over ssh: name them on the command line
+or list them in ~/.config/swarm/hosts. Each needs swarm in ~/.local/bin.
 
   cyan pane      agent working
   green pane     agent finished (flashes, chimes, stays for --linger seconds)
@@ -24,20 +27,25 @@ import subprocess
 import sys
 import termios
 import textwrap
+import threading
 import time
 import tty
 import unicodedata
-from collections import deque
+from collections import Counter, deque
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
+HOSTS_FILE = Path.home() / ".config/swarm/hosts"
+HOSTNAME = os.uname().nodename
 SOUNDS = {"done": "Windows Notify System Generic.wav",
           "turn": "Windows Notify Calendar.wav",
           "input": "Windows Exclamation.wav"}
 FLASH = 6        # seconds a newly finished pane flashes
 TURN_SHOWN = 60  # seconds the "your turn" banner stays up
 MIN_H = 7        # smallest useful pane height
+LOST = 10        # seconds of silence before another machine counts as offline
 
 RED, GREEN, YELLOW, BLUE, MAGENTA, CYAN, GREY = "31", "32", "33", "34", "35", "36", "90"
 TOOL_COLORS = {"Read": BLUE, "Glob": BLUE, "Grep": BLUE, "Edit": YELLOW, "Write": YELLOW,
@@ -86,6 +94,7 @@ def duration(secs):
 class Agent:
     def __init__(self, path):
         self.path = path
+        self.id = path.stem
         self.meta_path = path.with_name(path.stem + ".meta.json")
         self.meta, self.meta_mtime = {}, 0
         self.offset, self.partial = 0, b""
@@ -94,13 +103,18 @@ class Agent:
         self.tools = 0
         self.ended = False      # the transcript itself says the agent is finished
         self.handback = None    # id of the tool call that delivers the final report
-        self.was_done = False
 
     @property
     def done(self):
         # The finished flag only counts if written after the last event: a finished
         # agent can be resumed with a new message.
         return self.ended or (bool(self.meta.get("finished")) and self.meta_mtime >= self.last - 1)
+
+    def view(self):
+        """What a wall on another machine needs to draw this agent."""
+        return {"id": self.id, "meta": {k: self.meta.get(k) for k in ("description", "name", "agentType", "model")},
+                "done": self.done, "first": self.first, "last": self.last,
+                "tools": self.tools, "log": list(self.log)[-100:]}
 
     def poll(self):
         try:
@@ -181,33 +195,103 @@ def live_sessions():
     return sorted(found, key=lambda s: s["startedAt"])
 
 
+class Local:
+    """This machine's sessions, read from disk."""
+    name, online = HOSTNAME, True
+
+    def __init__(self):
+        self.agents = {}  # path -> Agent
+
+    def collect(self):
+        sessions, seen = live_sessions(), {}
+        for s in sessions:
+            s["agents"] = []
+            for path in (ROOT / "projects").glob(f"*/{s['sessionId']}/subagents/**/agent-*.jsonl"):
+                agent = seen[path] = self.agents.get(path) or Agent(path)
+                agent.poll()
+                # Skip agents orphaned by an earlier run of a resumed session.
+                if agent.last >= s["startedAt"] / 1000:
+                    s["agents"].append(agent)
+        self.agents = seen
+        return sessions
+
+
+def feed():
+    """Remote end of a Remote: one JSON line a second with whatever changed."""
+    local, sent = Local(), {}
+    while True:
+        sessions, changed = [], []
+        for s in local.collect():
+            for a in s["agents"]:
+                view = a.view()
+                if sent.get(a.id) != view:
+                    sent[a.id] = view
+                    changed.append(view)
+            sessions.append({k: s.get(k) for k in ("sessionId", "name", "cwd", "status", "waitingFor")}
+                            | {"agents": [a.id for a in s["agents"]]})
+        print(json.dumps({"now": time.time(), "sessions": sessions, "changed": changed}), flush=True)
+        time.sleep(1)
+
+
+class Remote(threading.Thread):
+    """Another machine's sessions, streamed by `swarm --feed` over ssh."""
+
+    def __init__(self, name):
+        super().__init__(daemon=True)
+        self.name, self.sessions, self.heard, self.ssh = name, [], 0, None
+        self.start()
+
+    @property
+    def online(self):
+        return time.time() - self.heard < LOST
+
+    def run(self):
+        while True:
+            self.ssh = subprocess.Popen(
+                ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "ServerAliveInterval=5",
+                 "-o", "ServerAliveCountMax=2", self.name, "~/.local/bin/swarm --feed"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            agents = {}
+            for line in self.ssh.stdout:
+                try:
+                    message = json.loads(line)
+                except ValueError:
+                    continue  # a login banner
+                skew = time.time() - message["now"]  # clocks differ a little between machines
+                for view in message["changed"]:
+                    view["first"] += skew
+                    view["last"] += skew
+                    agents[view["id"]] = SimpleNamespace(**view)
+                for s in message["sessions"]:
+                    s["agents"] = [agents[i] for i in s["agents"]]
+                self.sessions, self.heard = message["sessions"], time.time()
+            self.ssh.wait()
+            time.sleep(LOST)
+
+    def collect(self):
+        return self.sessions if self.online else []
+
+
 class Wall:
-    def __init__(self, linger, mute):
+    def __init__(self, linger, mute, hosts=()):
         self.linger, self.mute = linger, mute
         self.started = time.time()
-        self.agents = {}    # path -> Agent
+        self.machines = [Local()] + [Remote(h) for h in hosts]
         self.sessions = []
+        self.finished = {}  # agent id -> was it done at the last scan
         self.status = {}    # session id -> last seen (status, any agents running)
         self.turn = {}      # session id -> when it became the user's turn
 
     def scan(self):
         now = time.time()
-        self.sessions = live_sessions()
-        sounds, seen = set(), set()
+        self.sessions = [dict(s, host=m.name) for m in self.machines for s in m.collect()]
+        sounds = set()
         for s in self.sessions:
             sid = s["sessionId"]
-            s["agents"] = []
-            for path in (ROOT / "projects").glob(f"*/{sid}/subagents/**/agent-*.jsonl"):
-                agent = self.agents.setdefault(path, Agent(path))
-                seen.add(path)
-                agent.poll()
-                # Skip agents orphaned by an earlier run of a resumed session.
-                if agent.last < s["startedAt"] / 1000:
-                    continue
-                if agent.done and not agent.was_done and agent.last > self.started:
+            for a in s["agents"]:
+                if a.done and not self.finished.get(a.id) and a.last > self.started:
                     sounds.add("done")
-                agent.was_done = agent.done
-                s["agents"].append(agent)
+                self.finished[a.id] = a.done
             running = any(not a.done for a in s["agents"])
             status = s.get("status")
             before, had_running = self.status.get(sid, (status, running))
@@ -221,7 +305,6 @@ class Wall:
             else:
                 self.turn.pop(sid, None)
             self.status[sid] = (status, running)
-        self.agents = {p: a for p, a in self.agents.items() if p in seen}
         for name in ("input", "turn", "done"):  # only the most important one
             if name in sounds:
                 self.play(name)
@@ -238,6 +321,10 @@ class Wall:
         else:
             sys.stdout.write("\a")
 
+    def label(self, session):
+        """Session's machine as a prefix, when there is more than one machine."""
+        return f"{session['host']} ▸ " if len(self.machines) > 1 else ""
+
     # ---------- drawing ----------
 
     def render(self, width, height):
@@ -249,9 +336,9 @@ class Wall:
         working = sum(not a.done for a, _ in panes)
         banners = []
         for s in self.sessions:
-            name = s.get("name") or Path(s["cwd"]).name
+            name = self.label(s) + clean(s.get("name") or Path(s["cwd"]).name)
             if s.get("status") == "waiting":
-                text = f"  ⚠  {name} NEEDS YOUR INPUT: {s.get('waitingFor', 'waiting')}"
+                text = f"  ⚠  {name} NEEDS YOUR INPUT: {clean(s.get('waitingFor') or 'waiting')}"
                 banners.append((text, "1;97;41" if blink else "1;31;107"))
             elif now - self.turn.get(s["sessionId"], 0) < TURN_SHOWN:
                 banners.append((f"  ✔  {name} is done, your turn", "1;30;43"))
@@ -275,7 +362,12 @@ class Wall:
             panes.pop()
         hidden -= len(panes)
         panes.sort(key=lambda p: p[0].first)  # stable positions
-        status = "   ".join(f"{s.get('name')}: {clean(str(s.get('status')))}" for s in self.sessions)
+        parts = []
+        for m in self.machines:
+            counts = Counter(str(s.get("status")) for s in self.sessions if s["host"] == m.name)
+            parts.append(f"{m.name}: " + (", ".join(f"{n} {clean(k)}" for k, n in sorted(counts.items()))
+                                          or ("no sessions" if m.online else "offline")))
+        status = "   ".join(parts)
         top += (f" +{hidden} not shown " if hidden else "") + (" [muted] " if self.mute else "")
         cells[0, 0] = color(fit(f"{top}  {status}", width), "7")
 
@@ -308,11 +400,11 @@ class Wall:
         else:
             edge = CYAN
             mark, clock = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(now * 4) % 10], duration(now - a.first)
-        title = clean(a.meta.get("description") or a.meta.get("name") or a.path.stem)
+        title = self.label(session) + clean(a.meta.get("description") or a.meta.get("name") or a.id)
         kind = " · ".join(filter(None, [a.meta.get("agentType"),
                                         (a.meta.get("model") or "").removeprefix("claude-")]))
         quiet = f" · quiet {duration(now - a.last)}" if not a.done and now - a.last > 30 else ""
-        foot = f" {clock} · {a.tools} tools{quiet} · {kind} · {session.get('name')} "
+        foot = f" {clock} · {a.tools} tools{quiet} · {kind} · {clean(session.get('name') or '')} "
 
         def border(left, text, right):
             text = fit(text, min(w - 4, sum(map(char_width, text))))
@@ -342,11 +434,22 @@ def main():
     parser.add_argument("--mute", action="store_true", help="start without sounds")
     parser.add_argument("--linger", type=int, default=120, metavar="SECONDS",
                         help="how long finished panes stay up (default 120)")
+    parser.add_argument("--local", action="store_true", help="only this machine")
+    parser.add_argument("--feed", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("hosts", nargs="*", metavar="HOST", help="machines to show besides this one")
     args = parser.parse_args()
+    if args.feed:
+        try:
+            feed()
+        except (BrokenPipeError, KeyboardInterrupt):
+            os._exit(0)  # the wall at the other end is gone
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         sys.exit("swarm: needs a terminal")
 
-    wall = Wall(args.linger, args.mute)
+    hosts = args.hosts
+    if not hosts and not args.local and HOSTS_FILE.exists():
+        hosts = HOSTS_FILE.read_text().split()
+    wall = Wall(args.linger, args.mute, [h for h in hosts if h.lower() != HOSTNAME.lower()])
     saved = termios.tcgetattr(sys.stdin)
     shown, size, next_scan = {}, None, 0
     try:
@@ -377,6 +480,9 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        for machine in wall.machines[1:]:
+            if machine.ssh:
+                machine.ssh.terminate()
         sys.stdout.write("\x1b[?25h\x1b[?1049l")
         sys.stdout.flush()
         termios.tcsetattr(sys.stdin, termios.TCSADRAIN, saved)
