@@ -78,7 +78,7 @@ parse_git_branch() {
 
 # Check if current directory is dirty (has uncommitted changes)
 parse_git_dirty() {
-    [[ $(git status 2> /dev/null | tail -n1) != "nothing to commit, working tree clean" ]] && echo "*"
+    [[ -n $(git status --porcelain 2> /dev/null) ]] && echo "*"
 }
 
 #========== Prompt (PS1) ==========
@@ -205,7 +205,7 @@ diskuse() {
 
 # Show most used commands
 topcommands() {
-    history | awk '{print $2}' | sort | uniq -c | sort -rn | head -10
+    HISTTIMEFORMAT= history | awk '{print $2}' | sort | uniq -c | sort -rn | head -10
 }
 
 # Weather function (requires curl)
@@ -226,10 +226,10 @@ tnote() {
         return 1
     fi
     if [[ -z "$1" ]]; then
-        tmux set-environment -u TNOTE
+        tmux set-option -u @tnote
         echo "Note cleared"
     else
-        tmux set-environment TNOTE "$*"
+        tmux set-option @tnote "$*"
         echo "Note set: $*"
     fi
 }
