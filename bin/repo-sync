@@ -28,6 +28,7 @@
 #   REPO_SYNC_IGNORE="foo bar"       repo dir names to leave alone
 #   REPO_SYNC_CLONE_MISSING=1        clone repos the peer has and we don't
 #   REPO_SYNC_AUTO_PUSH=0            1 = also push branches that are only ahead
+#                                    of the remote branch of the same name
 
 CONFIG_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/repo-sync/config"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/repo-sync"
@@ -60,26 +61,42 @@ info()      { INFO+=("$1"); }
 plural() { [[ "$1" == 1 ]] && echo "$1 $2" || echo "$1 $2s"; }
 
 #========== Repo state ==========
-# These two are also shipped to the peer over ssh (via declare -f), so they
+# These three are also shipped to the peer over ssh (via declare -f), so they
 # must stay self-contained: no globals, no helpers.
 
 # Branches holding commits that exist on no remote, as "branch:count,..." or "-"
 repo_unpushed() {
     local d="$1" out="" br up track n
     while IFS=: read -r br up track _; do
-        if [[ -z "$up" ]]; then
+        # An upstream can also be "gone" because nothing was ever pushed: a clone
+        # of an empty repo tracks an origin/main that doesn't exist yet
+        if [[ -z "$up" ]] || [[ "$track" == gone && -z "$(git -C "$d" for-each-ref --count=1 refs/remotes)" ]]; then
             n=$(git -C "$d" rev-list --count "refs/heads/$br" --not --remotes 2>/dev/null) || n=0
         elif [[ "$track" =~ ahead\ ([0-9]+) ]]; then
             n="${BASH_REMATCH[1]}"
         else
-            n=0   # in sync, behind, or upstream gone (pushed once, deleted remotely)
+            n=0   # in sync, behind, or upstream gone (see repo_gone)
         fi
         [[ "$n" -gt 0 ]] && out+="${out:+,}$br:$n"
     done < <(git -C "$d" for-each-ref --format='%(refname:short):%(upstream):%(upstream:track,nobracket)' refs/heads)
     echo "${out:--}"
 }
 
-# One TSV line per repo: name, origin url, branch, HEAD, unpushed, dirty count
+# Branches whose remote branch was deleted but that hold commits on no remote, in
+# the same format. Either squash-merged leftovers or work added after the merge:
+# git can't tell which, so these are reported as info only
+repo_gone() {
+    local d="$1" out="" br track n
+    [[ -n "$(git -C "$d" for-each-ref --count=1 refs/remotes)" ]] || { echo "-"; return; }
+    while IFS=: read -r br track; do
+        [[ "$track" == gone ]] || continue
+        n=$(git -C "$d" rev-list --count "refs/heads/$br" --not --remotes 2>/dev/null) || n=0
+        [[ "$n" -gt 0 ]] && out+="${out:+,}$br:$n"
+    done < <(git -C "$d" for-each-ref --format='%(refname:short):%(upstream:track,nobracket)' refs/heads)
+    echo "${out:--}"
+}
+
+# One TSV line per repo: name, origin url, branch, HEAD, unpushed, dirty count, gone
 emit_state() {
     local root="$1" d url br head
     for d in "$root"/*/; do
@@ -88,8 +105,9 @@ emit_state() {
         url=$(git -C "$d" remote get-url origin 2>/dev/null) || url="-"
         br=$(git -C "$d" symbolic-ref --short -q HEAD) || br="-"
         head=$(git -C "$d" rev-parse -q --verify HEAD 2>/dev/null) || head="-"
-        printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${d##*/}" "$url" "$br" "$head" \
-            "$(repo_unpushed "$d")" "$(git -C "$d" status --porcelain 2>/dev/null | wc -l)"
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${d##*/}" "$url" "$br" "$head" \
+            "$(repo_unpushed "$d")" "$(git -C "$d" status --porcelain 2>/dev/null | wc -l)" \
+            "$(repo_gone "$d")"
     done
 }
 
@@ -107,7 +125,7 @@ busy_reason() {
 }
 
 sync_repo() {
-    local d="$1" name="${1##*/}" cur busy err dirty unpushed diverged="" entries entry
+    local d="$1" name="${1##*/}" cur busy err dirty unpushed gone diverged="" entries entry
     local br up track remote remoteref ahead behind
 
     if ! git -C "$d" remote get-url origin &>/dev/null; then
@@ -147,7 +165,7 @@ sync_repo() {
             elif git -C "$d" fetch --quiet . "$up:refs/heads/$br" &>/dev/null </dev/null; then
                 info "$name: fast-forwarded $br by $(plural "$behind" commit) (not checked out)"
             fi
-        elif (( ahead > 0 )) && [[ "$AUTO_PUSH" == 1 && -n "$remote" && -n "$remoteref" ]]; then
+        elif (( ahead > 0 )) && [[ "$AUTO_PUSH" == 1 && -n "$remote" && "$remoteref" == "refs/heads/$br" ]]; then
             if err=$(timeout 180 git -C "$d" push --quiet "$remote" "refs/heads/$br:$remoteref" 2>&1 </dev/null); then
                 info "$name: pushed $(plural "$ahead" commit) on $br"
             else
@@ -165,6 +183,9 @@ sync_repo() {
         [[ "$entry" == "-" || "$diverged" == *" ${entry%:*} "* ]] || unpushed+="${unpushed:+, }$entry"
     done
     [[ -n "$unpushed" ]] && attention "$name: unpushed commits ($unpushed) -- $(other_host) can't see them until pushed"
+
+    gone=$(repo_gone "$d")
+    [[ "$gone" != "-" ]] && info "$name: commits on no remote ($gone) -- the remote branch was deleted, squash-merged?"
 
     dirty=$(git -C "$d" status --porcelain 2>/dev/null | wc -l)
     (( dirty > 0 )) && info "$name: $(plural "$dirty" "uncommitted change")"
@@ -194,14 +215,14 @@ fetch_peer_state() {
     [[ "$ROOT" == "$HOME"/* ]] && remote_root="\$HOME/${ROOT#"$HOME"/}"
     ssh -o BatchMode=yes -o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new \
         "$PEER_USER@$ip" bash -s <<EOF
-$(declare -f repo_unpushed emit_state)
+$(declare -f repo_unpushed repo_gone emit_state)
 emit_state "$remote_root"
 EOF
 }
 
 sync_peer() {
     local peer ip cache fresh=0 seen="" suffix=""
-    local name url br head unpushed dirty err
+    local name url br head unpushed dirty gone err
     peer=$(other_host)
     cache="$STATE_DIR/peer-${peer,,}.tsv"
 
@@ -225,7 +246,7 @@ sync_peer() {
     # Offline peers are judged on what they last reported
     (( fresh )) || suffix=" (as of $(date -r "$cache" '+%b %-d %H:%M'), not reachable since)"
 
-    while IFS=$'\t' read -r name url br head unpushed dirty; do
+    while IFS=$'\t' read -r name url br head unpushed dirty gone; do
         [[ "$IGNORE" == *" $name "* ]] && continue
         seen+=" $name "
 
@@ -254,6 +275,8 @@ sync_peer() {
                 attention "$name: $peer has unpushed commits ($unpushed)$suffix"
             fi
         fi
+        # Reports cached by an older version have no such column
+        [[ "${gone:--}" != "-" ]] && info "$name: $peer has commits on no remote ($gone) -- the remote branch was deleted, squash-merged?$suffix"
         [[ "$dirty" -gt 0 ]] && info "$name: $peer has $(plural "$dirty" "uncommitted change")$suffix"
     done < "$cache"
 
@@ -460,7 +483,7 @@ main() {
         log)       cmd_log "$2" ;;
         install)   cmd_install ;;
         uninstall) cmd_uninstall ;;
-        *)         sed -n '3,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; return 1 ;;
+        *)         sed -n '3,31p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; return 1 ;;
     esac
 }
 

@@ -240,6 +240,11 @@ echo -ne '\e[2 q'
 
 #========== PATH Management ==========
 # PATH management moved to ~/.bashrc for consistency across all shell types
+# Except this: Debian and Ubuntu add it in ~/.profile, which bash skips when
+# ~/.bash_profile exists
+if [[ -d ~/.local/bin && ":$PATH:" != *":$HOME/.local/bin:"* ]]; then
+    export PATH="$HOME/.local/bin:$PATH"
+fi
 
 #========== Welcome Message ==========
 # Show system info on login (optional - comment out if not desired)
